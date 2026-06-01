@@ -38,11 +38,37 @@ class OllamaClient:
         except Exception as e:
             return f"Error inesperado: {str(e)}"
 
-    def _prepare_payload(self, prompt, modelo, imagen_path=None):
+    def generate_response_stream(self, prompt, modelo, imagen_path=None):
+        """
+        Genera una respuesta usando streaming.
+        Yield tokens conforme se reciben.
+        """
+        try:
+            payload = self._prepare_payload(prompt, modelo, imagen_path)
+            payload['stream'] = True
+            
+            response = requests.post(self.generate_url, json=payload, timeout=None, stream=True)
+            
+            if response.status_code == 200:
+                for line in response.iter_lines():
+                    if line:
+                        try:
+                            import json
+                            data = json.loads(line)
+                            if 'response' in data:
+                                yield data['response']
+                        except:
+                            pass
+            else:
+                yield f"Error: {response.status_code}"
+        except Exception as e:
+            yield f"Error: {str(e)}"
+
+    def _prepare_payload(self, prompt, modelo, imagen_path=None, stream=False):
         payload = {
             'model': modelo,
             'prompt': prompt,
-            'stream': False,
+            'stream': stream,
             'options': {
                 'num_ctx': 1024,
                 'num_batch': 32

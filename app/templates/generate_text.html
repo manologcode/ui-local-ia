@@ -7,6 +7,85 @@
     <title>Generación de Texto - Ollama</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <!-- Markdown & Syntax Highlighting -->
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/atom-one-dark.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
+    <style>
+        .prose-content h1, .prose-content h2, .prose-content h3, .prose-content h4, .prose-content h5, .prose-content h6 {
+            font-weight: bold;
+            margin-top: 1em;
+            margin-bottom: 0.5em;
+            line-height: 1.2;
+        }
+        .prose-content h1 { font-size: 2em; }
+        .prose-content h2 { font-size: 1.5em; }
+        .prose-content h3 { font-size: 1.25em; }
+        .prose-content h4 { font-size: 1.1em; }
+        .prose-content h5, .prose-content h6 { font-size: 1em; }
+        .prose-content p { margin-bottom: 0.8em; line-height: 1.6; }
+        .prose-content code {
+            background-color: rgba(0, 0, 0, 0.1);
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-family: 'Monaco', 'Courier New', monospace;
+            font-size: 0.9em;
+        }
+        .prose-content pre {
+            background-color: #282c34;
+            color: #abb2bf;
+            padding: 1em;
+            border-radius: 6px;
+            overflow-x: auto;
+            margin-bottom: 1em;
+        }
+        .prose-content pre code {
+            background-color: transparent;
+            padding: 0;
+            color: inherit;
+        }
+        .prose-content blockquote {
+            border-left: 4px solid #3b82f6;
+            padding-left: 1em;
+            margin-left: 0;
+            margin-bottom: 1em;
+            opacity: 0.8;
+            font-style: italic;
+        }
+        .prose-content ul, .prose-content ol {
+            margin-left: 1.5em;
+            margin-bottom: 1em;
+        }
+        .prose-content li {
+            margin-bottom: 0.3em;
+        }
+        .prose-content table {
+            border-collapse: collapse;
+            width: 100%;
+            margin-bottom: 1em;
+        }
+        .prose-content table th, .prose-content table td {
+            border: 1px solid #ddd;
+            padding: 8px 12px;
+            text-align: left;
+        }
+        .prose-content table th {
+            background-color: #f3f4f6;
+            font-weight: bold;
+        }
+        .prose-content a {
+            color: #3b82f6;
+            text-decoration: underline;
+        }
+        .prose-content a:hover {
+            opacity: 0.8;
+        }
+        .prose-content hr {
+            border: none;
+            border-top: 1px solid #ddd;
+            margin: 1em 0;
+        }
+    </style>
     <script>
         tailwind.config = {
             theme: {
@@ -104,6 +183,17 @@
                     </div>
                 </div>
 
+                <!-- Thinking Container -->
+                <div id="thinkingContainer" class="hidden mt-8">
+                    <div class="flex items-center space-x-2 mb-3">
+                        <i class="fas fa-lightbulb text-yellow-500 animate-pulse"></i>
+                        <h3 class="text-lg font-semibold text-gray-800">Pensamiento del modelo:</h3>
+                    </div>
+                    <div class="bg-yellow-50/80 backdrop-blur-sm rounded-lg p-6 shadow-inner border border-yellow-200">
+                        <div id="thinkingContent" class="text-gray-700 whitespace-pre-wrap font-mono text-sm"></div>
+                    </div>
+                </div>
+
                 <!-- Response Container -->
                 <div id="responseContainer">
                     {% if respuesta %}
@@ -132,11 +222,145 @@
     </footer>
 
     <script>
-        document.getElementById('generateForm').addEventListener('submit', function (e) {
-            document.getElementById('loading').classList.remove('hidden');
-            // Vaciar la caja de respuesta
-            document.getElementById('responseContainer').innerHTML = '';
+        // Configurar marked para renderizar markdown
+        marked.setOptions({
+            breaks: true,
+            gfm: true,
+            headerIds: true
         });
+
+        document.getElementById('generateForm').addEventListener('submit', async function (e) {
+            e.preventDefault();
+            
+            const prompt = document.getElementById('prompt').value;
+            const modelo = document.getElementById('modelo').value;
+            
+            if (!prompt || !modelo) {
+                alert('Por favor completa todos los campos');
+                return;
+            }
+            
+            // Mostrar loading
+            document.getElementById('loading').classList.remove('hidden');
+            document.getElementById('responseContainer').innerHTML = '';
+            document.getElementById('thinkingContainer').classList.add('hidden');
+            document.getElementById('thinkingContent').innerHTML = '';
+            
+            try {
+                const response = await fetch('/api/generate-stream', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({ prompt, modelo })
+                });
+                
+                if (!response.ok) {
+                    throw new Error(`Error: ${response.statusText}`);
+                }
+                
+                // Procesar SSE
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder();
+                let responseText = '';
+                let thinkingText = '';
+                let hasThinking = false;
+                
+                // Crear contenedor para la respuesta
+                let responseDiv = null;
+                let renderTimeout = null;
+                
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    
+                    const chunk = decoder.decode(value);
+                    const lines = chunk.split('\n');
+                    
+                    for (const line of lines) {
+                        if (line.startsWith('data: ')) {
+                            try {
+                                const data = JSON.parse(line.slice(6));
+                                
+                                if (data.type === 'response') {
+                                    // Crear contenedor si no existe
+                                    if (!responseDiv) {
+                                        responseDiv = createResponseDiv();
+                                        document.getElementById('responseContainer').innerHTML = '';
+                                        document.getElementById('responseContainer').appendChild(responseDiv);
+                                    }
+                                    
+                                    responseText += data.content;
+                                    
+                                    // Renderizar markdown con debounce
+                                    clearTimeout(renderTimeout);
+                                    renderTimeout = setTimeout(() => {
+                                        const contentDiv = responseDiv.querySelector('#responseContent');
+                                        contentDiv.innerHTML = marked.parse(responseText);
+                                        // Aplicar syntax highlighting
+                                        contentDiv.querySelectorAll('pre code').forEach(block => {
+                                            hljs.highlightElement(block);
+                                        });
+                                    }, 50);
+                                    
+                                } else if (data.type === 'thinking_chunk') {
+                                    hasThinking = true;
+                                    document.getElementById('thinkingContainer').classList.remove('hidden');
+                                    
+                                    thinkingText += data.content;
+                                    document.getElementById('thinkingContent').textContent = thinkingText;
+                                    
+                                } else if (data.type === 'done') {
+                                    // Renderizar final
+                                    if (responseDiv) {
+                                        clearTimeout(renderTimeout);
+                                        const contentDiv = responseDiv.querySelector('#responseContent');
+                                        contentDiv.innerHTML = marked.parse(responseText);
+                                        // Aplicar syntax highlighting
+                                        contentDiv.querySelectorAll('pre code').forEach(block => {
+                                            hljs.highlightElement(block);
+                                        });
+                                    }
+                                } else if (data.type === 'error') {
+                                    document.getElementById('responseContainer').innerHTML = 
+                                        `<div class="mt-8 p-4 bg-red-50 border border-red-200 rounded-lg text-red-700">Error: ${escapeHtml(data.content)}</div>`;
+                                }
+                            } catch (e) {
+                                console.error('Error parsing SSE data:', e);
+                            }
+                        }
+                    }
+                }
+                
+            } catch (error) {
+                console.error('Error:', error);
+                document.getElementById('responseContainer').innerHTML = 
+                    `<div class="mt-8 p-4 bg-red-50 border border-red-200 rounded-lg text-red-700">Error: ${escapeHtml(error.message)}</div>`;
+            } finally {
+                document.getElementById('loading').classList.add('hidden');
+            }
+        });
+        
+        function createResponseDiv() {
+            const div = document.createElement('div');
+            div.className = 'mt-8 space-y-4';
+            div.innerHTML = `
+                <div class="flex items-center space-x-2 text-gray-800">
+                    <i class="fas fa-robot text-primary"></i>
+                    <h2 class="text-xl font-semibold">Respuesta:</h2>
+                </div>
+                <div class="bg-gray-50/80 backdrop-blur-sm rounded-lg p-6 shadow-inner border border-gray-200">
+                    <div id="responseContent" class="prose-content text-gray-700"></div>
+                </div>
+            `;
+            return div;
+        }
+        
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
     </script>
 </body>
 

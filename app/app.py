@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, request
+from flask import Flask, render_template, request, jsonify, request, Response
 import os
 import sys
 import time
@@ -8,6 +8,8 @@ from update_podcast import create_episode
 import requests
 import logging
 import markdown2
+import json
+import re
 
 app = Flask(__name__)
 logging.basicConfig(level=logging.DEBUG)
@@ -97,6 +99,55 @@ def generate_text():
                          respuesta=respuesta,
                          modelo_seleccionado=modelo_seleccionado,
                          prompt_input=prompt_input)
+
+@app.route('/api/generate-stream', methods=['POST'])
+def generate_stream():
+    """Endpoint para generar texto con streaming en tiempo real"""
+    data = request.get_json()
+    prompt = data.get('prompt', '')
+    modelo = data.get('modelo', '')
+    
+    if not prompt or not modelo:
+        return jsonify({'error': 'Falta prompt o modelo'}), 400
+    
+    def generate():
+        """Generator para SSE (Server-Sent Events)"""
+        thinking_text = ""
+        response_text = ""
+        in_thinking = False
+        
+        try:
+            for chunk in ollama_client.generate_response_stream(prompt, modelo):
+                # Detectar si estamos dentro de <think> tags
+                if '<think>' in chunk:
+                    in_thinking = True
+                    chunk = chunk.replace('<think>', '')
+                
+                if '</think>' in chunk:
+                    in_thinking = False
+                    chunk = chunk.replace('</think>', '')
+                    # Enviar el pensamiento completo
+                    yield f'data: {json.dumps({"type": "thinking", "content": thinking_text})}\n\n'
+                    thinking_text = ""
+                    continue
+                
+                if in_thinking:
+                    thinking_text += chunk
+                    yield f'data: {json.dumps({"type": "thinking_chunk", "content": chunk})}\n\n'
+                else:
+                    response_text += chunk
+                    yield f'data: {json.dumps({"type": "response", "content": chunk})}\n\n'
+            
+            # Enviar evento de finalización
+            yield f'data: {json.dumps({"type": "done"})}\n\n'
+            
+        except Exception as e:
+            yield f'data: {json.dumps({"type": "error", "content": str(e)})}\n\n'
+    
+    return Response(generate(), mimetype='text/event-stream', headers={
+        'Cache-Control': 'no-cache',
+        'X-Accel-Buffering': 'no'
+    })
 
 @app.route('/text-to-audio', methods=['GET', 'POST'])
 def text_to_audio():
