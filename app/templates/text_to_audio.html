@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Texto a Audio - XTTS</title>
+    <title>Texto a Audio - Chatterbox</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <script>
@@ -63,20 +63,6 @@
                                          hover:border-primary/50"></textarea>
                     </div>
 
-                    <!-- Voice Selection -->
-                    <div class="space-y-2">
-                        <label for="voice" class="block text-sm font-medium text-gray-700">
-                            Voz
-                        </label>
-                        <select id="voice" name="voice" required class="w-full px-4 py-2.5 rounded-lg border border-gray-300 bg-white/80
-                                       focus:ring-2 focus:ring-primary/20 focus:border-primary
-                                       transition-all duration-200 cursor-pointer hover:border-primary/50">
-                            {% for speaker in speakers %}
-                            <option value="{{ speaker }}" {% if loop.first %}selected{% endif %}>{{ speaker }}</option>
-                            {% endfor %}
-                        </select>
-                    </div>
-
                     <!-- Language Selection -->
                     <div class="space-y-2">
                         <label for="lang" class="block text-sm font-medium text-gray-700">
@@ -91,6 +77,23 @@
                             <option value="de">Alemán</option>
                             <option value="it">Italiano</option>
                             <option value="pt">Portugués</option>
+                        </select>
+                    </div>
+
+                    <!-- Voice Selection -->
+                    <div class="space-y-2">
+                        <label for="voice" class="block text-sm font-medium text-gray-700">
+                            Voz de Chatterbox
+                        </label>
+                        <select id="voice" name="voice" required class="w-full px-4 py-2.5 rounded-lg border border-gray-300 bg-white/80
+                                       focus:ring-2 focus:ring-primary/20 focus:border-primary
+                                       transition-all duration-200 cursor-pointer hover:border-primary/50">
+                            {% for voice in voices %}
+                            <option value="{{ voice }}" {% if voice == default_voice %}selected{% endif %}>{{ voice }}</option>
+                            {% endfor %}
+                            {% if not voices %}
+                            <option value="default" selected>default</option>
+                            {% endif %}
                         </select>
                     </div>
 
@@ -180,8 +183,6 @@
     </footer>
 
     <script>
-        // URL base de la API
-        const XTTS_API_URL = '{{ xtts_api_url }}';
         const API_BASE_URL = '{{ api_base_url }}';
 
         // Referencias a elementos del DOM
@@ -195,7 +196,36 @@
         const podcastTitleInput = document.getElementById('podcastTitle');
         const uploadPodcastButton = document.getElementById('uploadPodcastButton');
         const textInput = document.getElementById('text'); // Get reference to the text input
+        const voiceInput = document.getElementById('voice');
         const podcastActions = document.getElementById('podcastActions'); // Get reference to the podcast actions container
+
+        async function loadChatterboxVoices() {
+            try {
+                const response = await fetch('/api/tts-voices');
+                if (!response.ok) {
+                    return;
+                }
+
+                const data = await response.json();
+                const voices = Array.isArray(data.voices) ? data.voices : [];
+                if (!voices.length) {
+                    return;
+                }
+
+                const selectedVoice = voiceInput.value || data.default_voice || voices[0];
+                voiceInput.innerHTML = voices.map(voice =>
+                    `<option value="${voice}">${voice}</option>`
+                ).join('');
+
+                voiceInput.value = voices.includes(selectedVoice)
+                    ? selectedVoice
+                    : (data.default_voice || voices[0]);
+            } catch (error) {
+                console.warn('No se pudieron actualizar las voces de Chatterbox:', error);
+            }
+        }
+
+        loadChatterboxVoices();
 
         // Función para mostrar error
         function showError(message) {
@@ -224,17 +254,18 @@
         // Función para comprobar el estado de la tarea
         async function checkJobStatus(jobId) {
             try {
-                const response = await fetch(`${XTTS_API_URL}/status/${jobId}`);
+                const response = await fetch(`/api/audio-status/${encodeURIComponent(jobId)}`);
 
                 if (!response.ok) {
-                    throw new Error(`Error al verificar estado: ${response.status}`);
+                    const statusError = await response.json().catch(() => ({}));
+                    throw new Error(statusError.error || `Error al verificar estado: ${response.status}`);
                 }
 
                 const statusData = await response.json();
 
                 if (statusData.status === 'completed') {
                     // Crear URL del audio
-                    const audioUrl = `${XTTS_API_URL}/audio/${jobId}`;
+                    const audioUrl = `/api/audio/${encodeURIComponent(jobId)}`;
 
                     // Actualizar reproductor y enlace de descarga
                     audioPlayer.src = audioUrl;
@@ -253,7 +284,8 @@
                     podcastActions.classList.remove('hidden');
 
                 } else if (statusData.status === 'failed') {
-                    showError(statusData.error_message || 'Error al generar el audio');
+                    const errors = Array.isArray(statusData.errors) ? statusData.errors.join(', ') : '';
+                    showError(statusData.error_message || errors || 'Error al generar el audio');
                 } else {
                     // Seguir comprobando si está en proceso
                     setTimeout(() => checkJobStatus(jobId), 2000);
@@ -271,8 +303,8 @@
 
             // Obtener valores del formulario
             const text = document.getElementById('text').value;
-            const voice = document.getElementById('voice').value;
             const lang = document.getElementById('lang').value;
+            const voice = voiceInput.value;
 
             // Validar entrada
             if (!text.trim()) {
@@ -287,20 +319,21 @@
 
             try {
                 // Enviar solicitud a la API
-                const response = await fetch(`${XTTS_API_URL}/text-to-speech`, {
+                const response = await fetch('/api/text-to-speech', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
                     },
                     body: JSON.stringify({
                         text: text,
-                        voice: voice,
-                        lang: lang
+                        lang: lang,
+                        voice: voice
                     })
                 });
 
                 if (!response.ok) {
-                    throw new Error(`Error: ${response.status}`);
+                    const requestError = await response.json().catch(() => ({}));
+                    throw new Error(requestError.error || `Error: ${response.status}`);
                 }
 
                 const data = await response.json();

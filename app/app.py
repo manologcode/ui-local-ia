@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, request, Response
+from flask import Flask, render_template, request, jsonify, Response
 import os
 import sys
 import time
@@ -21,7 +21,7 @@ ALLOWED_AUDIO_EXTENSIONS = {'mp3', 'wav', 'ogg'} # Added allowed audio extension
 
 # URLs de los servicios
 OLLAMA_API_URL = os.environ.get('OLLAMA_API_URL', 'http://localhost:11434')
-XTTS_API_URL = os.environ.get('XTTS_API_URL', 'http://localhost:5008')
+XTTS_API_URL = os.environ.get('XTTS_API_URL', 'http://192.168.1.69:5008').rstrip('/')
 WHISPER_API_URL = os.environ.get('WHISPER_API_URL', 'http://localhost:5090')
 
 
@@ -51,8 +51,8 @@ def check_service_connection(url, timeout=5):
     """Verifica si un servicio está disponible"""
     try:
         response = requests.get(url, timeout=timeout)
-        return response.status_code == 200
-    except:
+        return 200 <= response.status_code < 400
+    except requests.exceptions.RequestException:
         return False
 
 def get_available_services():
@@ -77,6 +77,7 @@ def generate_text():
     respuesta = None
     modelo_seleccionado = None
     prompt_input = ''
+    tiempo_respuesta = None
     available_models = ollama_client.list_models()
     modelos_dict = {model: model for model in available_models} # Create a dictionary for the template
 
@@ -88,7 +89,9 @@ def generate_text():
 
         if modelo_seleccionado:
             # Generar respuesta usando el cliente de Ollama
+            inicio = time.time()
             respuesta = ollama_client.generate_response(prompt_input, modelo_seleccionado)
+            tiempo_respuesta = round(time.time() - inicio, 2)
             # Formatear respuesta en markdown a HTML
             respuesta = markdown2.markdown(respuesta, extras=['fenced-code-blocks', 'tables', 'task_lists'])
         else:
@@ -97,6 +100,7 @@ def generate_text():
     return render_template('generate_text.html',
                          modelos=modelos_dict,
                          respuesta=respuesta,
+                         tiempo_respuesta=tiempo_respuesta,
                          modelo_seleccionado=modelo_seleccionado,
                          prompt_input=prompt_input)
 
@@ -115,34 +119,51 @@ def generate_stream():
         thinking_text = ""
         response_text = ""
         in_thinking = False
+        start_time = time.time()
+
+        def sse(payload):
+            return f'data: {json.dumps(payload)}\n\n'
         
         try:
-            for chunk in ollama_client.generate_response_stream(prompt, modelo):
-                # Detectar si estamos dentro de <think> tags
+            for kind, chunk in ollama_client.generate_response_stream(prompt, modelo):
+                if kind == 'error':
+                    yield sse({"type": "error", "content": chunk})
+                    return
+
+                if kind == 'thinking':
+                    thinking_text += chunk
+                    yield sse({"type": "thinking_chunk", "content": chunk})
+                    continue
+
+                # kind == 'response': soportar modelos que usan etiquetas <think>
                 if '<think>' in chunk:
                     in_thinking = True
                     chunk = chunk.replace('<think>', '')
-                
+
                 if '</think>' in chunk:
                     in_thinking = False
                     chunk = chunk.replace('</think>', '')
-                    # Enviar el pensamiento completo
-                    yield f'data: {json.dumps({"type": "thinking", "content": thinking_text})}\n\n'
-                    thinking_text = ""
+                    if thinking_text:
+                        yield sse({"type": "thinking", "content": thinking_text})
+                        thinking_text = ""
+                    if chunk:
+                        response_text += chunk
+                        yield sse({"type": "response", "content": chunk})
                     continue
-                
+
                 if in_thinking:
                     thinking_text += chunk
-                    yield f'data: {json.dumps({"type": "thinking_chunk", "content": chunk})}\n\n'
-                else:
+                    yield sse({"type": "thinking_chunk", "content": chunk})
+                elif chunk:
                     response_text += chunk
-                    yield f'data: {json.dumps({"type": "response", "content": chunk})}\n\n'
-            
-            # Enviar evento de finalización
-            yield f'data: {json.dumps({"type": "done"})}\n\n'
-            
+                    yield sse({"type": "response", "content": chunk})
+
+            # Enviar evento de finalización con tiempo de respuesta
+            elapsed = round(time.time() - start_time, 2)
+            yield sse({"type": "done", "elapsed": elapsed})
+
         except Exception as e:
-            yield f'data: {json.dumps({"type": "error", "content": str(e)})}\n\n'
+            yield sse({"type": "error", "content": str(e)})
     
     return Response(generate(), mimetype='text/event-stream', headers={
         'Cache-Control': 'no-cache',
@@ -152,59 +173,131 @@ def generate_stream():
 @app.route('/text-to-audio', methods=['GET', 'POST'])
 def text_to_audio():
     """Endpoint para convertir texto a audio"""
-    xtts_api_url = os.environ.get('XTTS_API_URL', 'http://localhost:5008')
-    speakers = ['Claribel Dervla', 'Daisy Studious', 'Gracie Wise', 'Tammie Ema', 'Alison Dietlinde', 'Ana Florence', 'Annmarie Nele', 'Asya Anara', 'Brenda Stern', 'Gitta Nikolina', 'Henriette Usha', 'Sofia Hellen', 'Tammy Grit', 'Tanja Adelina', 'Vjollca Johnnie', 'Andrew Chipper', 'Badr Odhiambo', 'Dionisio Schuyler', 'Royston Min', 'Viktor Eka', 'Abrahan Mack', 'Adde Michal', 'Baldur Sanjin', 'Craig Gutsy', 'Damien Black', 'Gilberto Mathias', 'Ilkin Urbano', 'Kazuhiko Atallah', 'Ludvig Milivoj', 'Suad Qasim', 'Torcull Diarmuid', 'Viktor Menelaos', 'Zacharie Aimilios', 'Nova Hogarth', 'Maja Ruoho', 'Uta Obando', 'Lidiya Szekeres', 'Chandra MacFarland', 'Szofi Granger', 'Camilla Holmström', 'Lilya Stainthorpe', 'Zofija Kendrick', 'Narelle Moon', 'Barbora MacLean', 'Alexandra Hisakawa', 'Alma María', 'Rosemary Okafor', 'Ige Behringer', 'Filip Traverse', 'Damjan Chapman', 'Wulf Carlevaro', 'Aaron Dreschner', 'Kumar Dahl', 'Eugenio Mataracı', 'Ferran Simen', 'Xavier Hayasaka', 'Luis Moray', 'Marcos Rudaski']
-
-    # Construct the base URL for the Flask app
-    # This assumes the app is accessed via the host and port it's running on
-    # In a production environment, this might need to be more sophisticated
-    api_base_url = f"http://{request.host}"
-    return render_template('text_to_audio.html', xtts_api_url=xtts_api_url, api_base_url=api_base_url, speakers=speakers)
-
-@app.route('/check-audio-status/<task_id>')
-def check_audio_status(task_id):
-    """Endpoint para verificar el estado de la generación de audio"""
+    voices = []
+    default_voice = 'default'
     try:
-        response = requests.get(f'{XTTS_API_URL}/status/{task_id}')
-        if response.status_code == 200:
-            status_data = response.json()
-            if status_data.get('status') == 'completed':
-                # Si está completado, obtener el audio
-                audio_data = response.content
-                audio_filename = f"audio_{int(time.time())}.mp3"
-                audio_path = os.path.join('static', 'audio', audio_filename)
+        upstream = requests.get(
+            f'{XTTS_API_URL}/voices',
+            params={'engine': 'chatterbox'},
+            timeout=15
+        )
+        upstream.raise_for_status()
+        voices_data = upstream.json()
+        voices = voices_data.get('voices') or []
+        default_voice = voices_data.get('default_voice') or (
+            voices[0] if voices else 'default'
+        )
+    except requests.exceptions.RequestException as exc:
+        app.logger.error("Error loading Chatterbox voices: %s", exc)
 
-                # Asegurarse de que existe el directorio
-                os.makedirs(os.path.dirname(audio_path), exist_ok=True)
+    return render_template('text_to_audio.html',
+                           api_base_url=request.host_url.rstrip('/'),
+                           voices=voices,
+                           default_voice=default_voice)
 
-                # Guardar el archivo
-                with open(audio_path, 'wb') as f:
-                    f.write(audio_data)
 
-                return jsonify({
-                    'status': 'completed',
-                    'audio_url': f"/static/audio/{audio_filename}"
-                })
-            elif status_data.get('status') == 'failed':
-                return jsonify({
-                    'status': 'failed',
-                    'error': 'Error en la generación del audio'
-                })
-            else:
-                return jsonify({
-                    'status': 'processing',
-                    'message': 'El audio está siendo generado'
-                })
-        else:
-            return jsonify({
-                'status': 'error',
-                'error': f"Error al verificar el estado: {response.status_code}"
-            })
-    except Exception as e:
+@app.route('/api/tts-voices')
+def get_tts_voices():
+    """Obtiene las voces de Chatterbox desde el servicio TTS."""
+    try:
+        upstream = requests.get(
+            f'{XTTS_API_URL}/voices',
+            params={'engine': 'chatterbox'},
+            timeout=15
+        )
+        upstream.raise_for_status()
+        return jsonify(upstream.json()), upstream.status_code
+    except requests.exceptions.RequestException as exc:
+        app.logger.error("Error loading Chatterbox voices: %s", exc)
         return jsonify({
-            'status': 'error',
-            'error': str(e)
-        })
+            'engine': 'chatterbox',
+            'default_voice': 'default',
+            'voices': ['default']
+        }), 502
+
+@app.route('/api/text-to-speech', methods=['POST'])
+def create_audio_job():
+    """Crea una tarea en el servicio central de texto a voz."""
+    data = request.get_json(silent=True) or {}
+    text = str(data.get('text', '')).strip()
+    if not text:
+        return jsonify({'error': 'El texto es obligatorio'}), 400
+
+    payload = {
+        'text': text,
+        'lang': data.get('lang', 'es'),
+        'engine': 'chatterbox',
+        'voice': data.get('voice') or 'default'
+    }
+
+    try:
+        upstream = requests.post(
+            f'{XTTS_API_URL}/text-to-speech',
+            json=payload,
+            timeout=30
+        )
+        upstream.raise_for_status()
+        return jsonify(upstream.json()), upstream.status_code
+    except requests.exceptions.RequestException as exc:
+        app.logger.error("Error creating audio job: %s", exc)
+        detail = _upstream_error(exc)
+        return jsonify({'error': detail}), 502
+
+
+@app.route('/api/audio-status/<job_id>')
+def get_audio_job_status(job_id):
+    """Consulta el estado de una tarea en el servicio de texto a voz."""
+    try:
+        upstream = requests.get(
+            f'{XTTS_API_URL}/status/{job_id}',
+            timeout=15
+        )
+        upstream.raise_for_status()
+        return jsonify(upstream.json()), upstream.status_code
+    except requests.exceptions.RequestException as exc:
+        app.logger.error("Error checking audio job %s: %s", job_id, exc)
+        return jsonify({'error': _upstream_error(exc)}), 502
+
+
+@app.route('/api/audio/<job_id>')
+def download_generated_audio(job_id):
+    """Descarga un audio generado sin exponer el servicio interno al navegador."""
+    try:
+        upstream = requests.get(
+            f'{XTTS_API_URL}/audio/{job_id}',
+            timeout=(15, 300)
+        )
+        upstream.raise_for_status()
+    except requests.exceptions.RequestException as exc:
+        app.logger.error("Error downloading audio job %s: %s", job_id, exc)
+        return jsonify({'error': _upstream_error(exc)}), 502
+
+    response = Response(upstream.content, status=upstream.status_code)
+    response.headers['Content-Type'] = upstream.headers.get(
+        'Content-Type',
+        'audio/mpeg'
+    )
+    response.headers['Content-Disposition'] = (
+        f'inline; filename="audio_{job_id}.mp3"'
+    )
+    return response
+
+
+def _upstream_error(exc):
+    """Obtiene un mensaje útil del servicio TTS sin ocultar el error."""
+    response = getattr(exc, 'response', None)
+    if response is None:
+        return f'No se pudo conectar con el servicio de audio: {exc}'
+
+    try:
+        body = response.json()
+        if isinstance(body, dict):
+            detail = body.get('detail') or body.get('error')
+            if detail:
+                return detail if isinstance(detail, str) else str(detail)
+    except ValueError:
+        pass
+    return f'El servicio de audio respondió con estado {response.status_code}'
 
 @app.route('/image-to-text', methods=['GET', 'POST'])
 def image_to_text():
